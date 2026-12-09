@@ -3,6 +3,7 @@ import pygame
 import sys
 import math
 import os
+import json
 import importlib.util
 import traceback
 
@@ -46,12 +47,10 @@ small_font = pygame.font.SysFont("Arial", 12)
 SPRITE_SIZE = 256
 SPRITE_COUNT = 43
 
-DISABLED_ARROWS = {
-    25, 31,
-    34, 35, 36, 37, 38, 39, 40
-}
+DISABLED_ARROWS = {}
 
-sheet = pygame.image.load("arrows.png").convert_alpha()
+SCRIPT_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
+sheet = pygame.image.load(os.path.join(SCRIPT_DIRECTORY, "arrows.png")).convert_alpha()
 
 SHEET_COLUMNS = sheet.get_width() // SPRITE_SIZE
 
@@ -77,15 +76,23 @@ for i in range(SPRITE_COUNT):
 # CUSTOM ARROW FUNCTIONS
 # ==============================
 
-FUNCTIONS_FOLDER = "functions"
+FUNCTIONS_FOLDER = os.path.join(SCRIPT_DIRECTORY, "functions")
 
 
 class ArrowFunctions:
-    def __init__(self, arrow_id, handler, get_outputs, get_inputs):
+    def __init__(
+        self,
+        arrow_id,
+        handler,
+        get_outputs,
+        get_inputs,
+        customize=None
+    ):
         self.arrow_id = arrow_id
         self.handler = handler
         self.get_outputs = get_outputs
         self.get_inputs = get_inputs
+        self.customize = customize
 
 
 def _empty_outputs():
@@ -135,6 +142,8 @@ def load_arrow_functions():
             get_outputs = getattr(module, "get_outputs")
             get_inputs = getattr(module, "get_inputs")
 
+            customize = getattr(module, "customize", None)
+
             if not all(
                 callable(fn)
                 for fn in (handler, get_outputs, get_inputs)
@@ -144,11 +153,15 @@ def load_arrow_functions():
                     "must all be functions"
                 )
 
+            if customize is not None and not callable(customize):
+                raise TypeError("customize must be a function")
+
             loaded[arrow_id] = ArrowFunctions(
                 arrow_id,
                 handler,
                 get_outputs,
-                get_inputs
+                get_inputs,
+                customize
             )
 
             print(f"Loaded arrow {arrow_id}: {file_path}")
@@ -352,6 +365,11 @@ def normalize_handler_result(result, arrow_id):
                     "Flip action must be ('flip', dx, dy)"
                 )
 
+        elif action_type == "advance":
+            if len(action) != 3:
+                raise TypeError(
+                    "Advance action must be ('advance', dx, dy)"
+                )
         else:
             raise ValueError(
                 f"Arrow {arrow_id}: unknown action {action_type!r}"
@@ -399,6 +417,10 @@ def normalize_handler_result(result, arrow_id):
             validated_actions.append(
                 ("flip", dx, dy)
             )
+        elif action_type == "advance":
+            validated_actions.append(
+                ("advance", dx, dy)
+            )
 
     color = tuple(
         max(0, min(255, int(channel)))
@@ -417,8 +439,8 @@ ARROW_ROWS = [
     [5, 6, 7, 8],
     [9, 10, 11, 12, 13],
     [14, 15, 16, 17, 18],
-    [19, 20, 23, 32, 24],
-    [26, 27, 28],
+    [19, 20, 23, 24],
+    [26, 27],
     [33, 41, 42, 29]
 ]
 
@@ -464,13 +486,92 @@ selected_sprite = ARROW_ROWS[0][0]
 tiles = {}
 selected_tiles = set()
 clipboard = {}
+clipboard_properties = {}
 
 rotation = 0
 flipped = False
 
-arrow_states = {}
+arrow_states = {}
+arrow42_last_signal_time = {}
+arrow42_signal_active = {}
+arrow42_last_interval = {}
+arrow41_signal_counts = {}
+pending_arrow_clicks = set()
+pending_action_signals = {}
 simulation_timer = 0.0
 
+# ==============================
+# CUSTOMIZATION DATA
+# ==============================
+
+tile_properties = {}
+
+customize_target = None
+customize_schema = {}
+customize_values = {}
+
+customize_active_field = None
+customize_replace_value = False
+customize_fields = []
+customize_buttons = {}
+
+customize_popup = pygame.Rect(0, 0, 460, 200)
+
+PROJECT_SAVE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "project.json"
+)
+
+
+def save_project_data():
+    project_data = {
+        "tiles": [
+            [x, y, sprite_id, angle, is_flipped]
+            for (x, y), (sprite_id, angle, is_flipped) in sorted(tiles.items())
+        ],
+        "tile_properties": [
+            [x, y, properties]
+            for (x, y), properties in sorted(tile_properties.items())
+            if (x, y) in tiles
+        ]
+    }
+
+    temp_path = PROJECT_SAVE_PATH + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as save_file:
+        json.dump(project_data, save_file, indent=2)
+    os.replace(temp_path, PROJECT_SAVE_PATH)
+
+
+def load_project_data():
+    global arrow_states
+
+    if not os.path.isfile(PROJECT_SAVE_PATH):
+        return
+
+    try:
+        with open(PROJECT_SAVE_PATH, "r", encoding="utf-8") as save_file:
+            project_data = json.load(save_file)
+
+        for x, y, sprite_id, angle, is_flipped in project_data.get("tiles", []):
+            if 0 <= int(sprite_id) < SPRITE_COUNT:
+                pos = (int(x), int(y))
+                tiles[pos] = (int(sprite_id), int(angle) % 360, bool(is_flipped))
+
+        for x, y, properties in project_data.get("tile_properties", []):
+            pos = (int(x), int(y))
+            if pos in tiles and isinstance(properties, dict):
+                tile_properties[pos] = properties
+
+        arrow_states = {
+            pos: (False, DEFAULT_ARROW_COLOR)
+            for pos in tiles
+        }
+
+    except (OSError, ValueError, TypeError) as error:
+        print(f"Could not load project data from {PROJECT_SAVE_PATH}: {error}")
+
+
+load_project_data()
 # ==============================
 # CAMERA
 # ==============================
@@ -533,6 +634,433 @@ def world_to_screen(x, y):
             (y - camera_y) * zoom
         )
     )
+
+
+# ==============================
+# CUSTOMIZATION FUNCTIONS
+# ==============================
+
+def get_default_properties(sprite_id):
+    arrow = arrow_functions[sprite_id]
+
+    if arrow.customize is None:
+        return {}
+
+    schema = arrow.customize()
+
+    if not isinstance(schema, dict):
+        raise TypeError(
+            f"Arrow {sprite_id}: customize() must return a dictionary"
+        )
+
+    properties = {}
+
+    for name, definition in schema.items():
+        if not isinstance(definition, dict):
+            raise TypeError(
+                f"Arrow {sprite_id}: invalid property {name}"
+            )
+
+        if "default" not in definition:
+            raise ValueError(
+                f"Arrow {sprite_id}: property {name} has no default"
+            )
+
+        properties[name] = definition["default"]
+
+    return properties
+
+
+def open_customize(pos):
+    global customize_target
+    global customize_schema
+    global customize_values
+    global customize_active_field
+    global customize_popup
+    global customize_fields
+    global customize_buttons
+
+    if pos not in tiles:
+        return
+
+    sprite_id = tiles[pos][0]
+    arrow = arrow_functions[sprite_id]
+
+    if arrow.customize is None:
+        return
+
+    try:
+        schema = arrow.customize()
+
+        if not isinstance(schema, dict):
+            raise TypeError("customize() must return a dictionary")
+
+        defaults = get_default_properties(sprite_id)
+
+        existing = tile_properties.get(pos, {})
+
+        customize_target = pos
+        customize_schema = schema
+
+        customize_values = defaults.copy()
+        customize_values.update(existing)
+
+        customize_active_field = None
+        customize_fields = []
+        customize_buttons = {}
+
+        popup_height = max(
+            125,
+            105 + len(schema) * 48
+        )
+
+        customize_popup = pygame.Rect(
+            WIDTH // 2 - 230,
+            HEIGHT // 2 - popup_height // 2,
+            460,
+            popup_height
+        )
+
+    except Exception as error:
+        print(f"Customization error: {error}")
+        traceback.print_exc()
+
+
+def parse_customize_value(name, value, definition):
+    property_type = definition.get("type", "str")
+
+    if property_type == "bool":
+        return bool(value)
+
+    if property_type == "int":
+        result = int(value)
+
+        if "min" in definition:
+            result = max(definition["min"], result)
+
+        if "max" in definition:
+            result = min(definition["max"], result)
+
+        return result
+
+    if property_type == "float":
+        result = float(value)
+
+        if "min" in definition:
+            result = max(definition["min"], result)
+
+        if "max" in definition:
+            result = min(definition["max"], result)
+
+        return result
+
+    if property_type == "color":
+        if isinstance(value, (tuple, list)):
+            result = tuple(int(v) for v in value)
+        else:
+            result = tuple(
+                int(channel.strip())
+                for channel in value.split(",")
+            )
+
+        if len(result) != 3:
+            raise ValueError(
+                "Color must contain exactly three channels"
+            )
+
+        return tuple(
+            max(0, min(255, channel))
+            for channel in result
+        )
+
+    return str(value)
+
+
+def commit_active_customize_field():
+    global customize_active_field
+
+    if customize_active_field is None:
+        return True
+
+    name = customize_active_field
+    definition = customize_schema[name]
+
+    try:
+        customize_values[name] = parse_customize_value(
+            name,
+            customize_values[name],
+            definition
+        )
+
+        customize_active_field = None
+        return True
+
+    except (ValueError, TypeError):
+        return False
+
+
+def close_customize(save=False):
+    global customize_target
+    global customize_active_field
+
+    if customize_target is not None and save:
+        if not commit_active_customize_field():
+            return
+
+        tile_properties[customize_target] = (
+            customize_values.copy()
+        )
+        save_project_data()
+
+    customize_target = None
+    customize_active_field = None
+
+
+def handle_customize_click(pos):
+    global customize_active_field
+    global customize_replace_value
+
+    if customize_target is None:
+        return False
+
+    if customize_buttons.get("save") and customize_buttons["save"].collidepoint(pos):
+        close_customize(True)
+        return True
+
+    if customize_buttons.get("cancel") and customize_buttons["cancel"].collidepoint(pos):
+        close_customize(False)
+        return True
+
+    for name, rect in customize_fields:
+        if rect.collidepoint(pos):
+            if customize_active_field is not None:
+                if not commit_active_customize_field():
+                    return True
+
+            definition = customize_schema[name]
+            property_type = definition.get("type", "str")
+
+            if property_type == "bool":
+                customize_values[name] = not customize_values[name]
+                customize_active_field = None
+                customize_replace_value = False
+            else:
+                customize_active_field = name
+                customize_replace_value = True
+
+            return True
+
+    # Clicking outside the popup does not place or delete arrows.
+    return True
+
+def handle_customize_key(event):
+    global customize_active_field
+    global customize_replace_value
+
+    if customize_target is None:
+        return False
+
+    if event.key == pygame.K_ESCAPE:
+        close_customize(False)
+        return True
+
+    if event.key == pygame.K_RETURN:
+        if customize_active_field is not None:
+            commit_active_customize_field()
+        else:
+            close_customize(True)
+
+        return True
+
+    if customize_active_field is None:
+        return True
+
+    name = customize_active_field
+    definition = customize_schema[name]
+    property_type = definition.get("type", "str")
+
+    current_value = customize_values[name]
+
+    if property_type == "color":
+        if isinstance(current_value, (tuple, list)):
+            current = ", ".join(map(str, current_value))
+        else:
+            current = str(current_value)
+    else:
+        current = str(current_value)
+
+    if customize_replace_value:
+        current = ""
+        customize_replace_value = False
+
+    if event.mod & pygame.KMOD_CTRL and event.key == pygame.K_a:
+        current = ""
+    elif event.key == pygame.K_BACKSPACE:
+        current = current[:-1]
+    elif event.unicode and event.unicode.isprintable():
+        current += event.unicode
+
+    customize_values[name] = current
+
+    return True
+
+def draw_customize_popup():
+    global customize_buttons
+    if customize_target is None:
+        return
+
+    overlay = pygame.Surface(
+        (WIDTH, HEIGHT),
+        pygame.SRCALPHA
+    )
+
+    overlay.fill((0, 0, 0, 160))
+    screen.blit(overlay, (0, 0))
+
+    pygame.draw.rect(
+        screen,
+        PANEL,
+        customize_popup,
+        border_radius=10
+    )
+
+    pygame.draw.rect(
+        screen,
+        (80, 80, 80),
+        customize_popup,
+        2,
+        border_radius=10
+    )
+
+    sprite_id = tiles[customize_target][0]
+
+    title = font.render(
+        f"Customize Arrow {sprite_id}",
+        True,
+        WHITE
+    )
+
+    screen.blit(
+        title,
+        (customize_popup.x + 18, customize_popup.y + 15)
+    )
+
+    customize_fields.clear()
+
+    y = customize_popup.y + 55
+
+    for name, definition in customize_schema.items():
+        label = definition.get("label", name)
+        property_type = definition.get("type", "str")
+
+        screen.blit(
+            small_font.render(label, True, WHITE),
+            (customize_popup.x + 18, y + 10)
+        )
+
+        field_rect = pygame.Rect(
+            customize_popup.x + 210,
+            y,
+            225,
+            34
+        )
+
+        value = customize_values.get(name)
+
+        if property_type == "bool":
+            text = "ON" if value else "OFF"
+
+        elif property_type == "color":
+            if isinstance(value, (tuple, list)):
+                text = ", ".join(map(str, value))
+            else:
+                text = str(value)
+
+        else:
+            text = str(value)
+
+        pygame.draw.rect(
+            screen,
+            PANEL_DARK,
+            field_rect,
+            border_radius=5
+        )
+
+        border_color = (
+            BLUE
+            if customize_active_field == name
+            else (75, 75, 75)
+        )
+
+        pygame.draw.rect(
+            screen,
+            border_color,
+            field_rect,
+            2,
+            border_radius=5
+        )
+
+        rendered = small_font.render(
+            text,
+            True,
+            WHITE
+        )
+
+        screen.blit(
+            rendered,
+            (field_rect.x + 8, field_rect.y + 9)
+        )
+
+        customize_fields.append(
+            (name, field_rect)
+        )
+
+        y += 48
+
+    button_y = customize_popup.bottom - 42
+
+    save_rect = pygame.Rect(
+        customize_popup.right - 205,
+        button_y,
+        90,
+        30
+    )
+
+    cancel_rect = pygame.Rect(
+        customize_popup.right - 105,
+        button_y,
+        90,
+        30
+    )
+
+    pygame.draw.rect(
+        screen,
+        (45, 130, 75),
+        save_rect,
+        border_radius=5
+    )
+
+    pygame.draw.rect(
+        screen,
+        (130, 55, 55),
+        cancel_rect,
+        border_radius=5
+    )
+
+    screen.blit(
+        small_font.render("Save", True, WHITE),
+        (save_rect.x + 29, save_rect.y + 8)
+    )
+
+    screen.blit(
+        small_font.render("Cancel", True, WHITE),
+        (cancel_rect.x + 23, cancel_rect.y + 8)
+    )
+
+    customize_buttons = {
+        "save": save_rect,
+        "cancel": cancel_rect
+    }
 
 
 # ==============================
@@ -643,12 +1171,73 @@ def draw_tiles():
 
         screen.blit(image, (x, y))
 
+        if sprite_id == 33:
+            properties = get_default_properties(33)
+            properties.update(tile_properties.get((tx, ty), {}))
+            display_text = str(properties.get("text", "Text"))
+            text_surface = small_font.render(display_text, True, WHITE)
+            text_rect = text_surface.get_rect(
+                midbottom=(x + width // 2, y - 2)
+            )
+            pygame.draw.rect(
+                screen,
+                PANEL_DARK,
+                text_rect.inflate(6, 4),
+                border_radius=3
+            )
+            screen.blit(text_surface, text_rect)
+
+        elif sprite_id == 42:
+            interval = arrow42_last_interval.get((tx, ty))
+            interval_text = "..." if interval is None else f"{interval:.2f}s"
+            interval_surface = small_font.render(interval_text, True, WHITE)
+            interval_rect = interval_surface.get_rect(
+                midbottom=(x + width // 2, y - 2)
+            )
+            pygame.draw.rect(
+                screen,
+                PANEL_DARK,
+                interval_rect.inflate(6, 4),
+                border_radius=3
+            )
+            screen.blit(interval_surface, interval_rect)
+
+        elif sprite_id == 41:
+            signal_count_text = str(arrow41_signal_counts.get((tx, ty), 0))
+            signal_count_surface = small_font.render(
+                signal_count_text,
+                True,
+                WHITE
+            )
+            signal_count_rect = signal_count_surface.get_rect(
+                midbottom=(x + width // 2, y - 2)
+            )
+            pygame.draw.rect(
+                screen,
+                PANEL_DARK,
+                signal_count_rect.inflate(6, 4),
+                border_radius=3
+            )
+            screen.blit(signal_count_surface, signal_count_rect)
+
         if (tx, ty) in selected_tiles:
             pygame.draw.rect(
                 screen,
                 BLUE,
                 (x, y, width, height),
                 max(1, round(2 * zoom))
+            )
+
+        # Small customization indicator.
+        if arrow_functions[sprite_id].customize is not None:
+            indicator_x = x + width - max(7, round(10 * zoom))
+            indicator_y = y + max(7, round(10 * zoom))
+
+            pygame.draw.circle(
+                screen,
+                (255, 190, 65),
+                (indicator_x, indicator_y),
+                max(2, round(3 * zoom))
             )
 
 
@@ -683,9 +1272,23 @@ def draw_preview():
     preview_color = DEFAULT_ARROW_COLOR
 
     try:
-        preview_result = arrow_functions[
-            selected_sprite
-        ].handler(0, False, None)
+        sprite_arrow = arrow_functions[selected_sprite]
+
+        if sprite_arrow.customize is not None:
+            preview_properties = get_default_properties(selected_sprite)
+
+            preview_result = sprite_arrow.handler(
+                0,
+                False,
+                None,
+                preview_properties
+            )
+        else:
+            preview_result = sprite_arrow.handler(
+                0,
+                False,
+                None
+            )
 
         _, preview_color, _ = normalize_handler_result(
             preview_result,
@@ -854,6 +1457,14 @@ def draw_palette():
 
             screen.blit(image, (x + 4, y + 4))
 
+            if arrow_functions[sprite_id].customize is not None:
+                pygame.draw.circle(
+                    screen,
+                    (255, 190, 65),
+                    (x + 42, y + 7),
+                    3
+                )
+
     pygame.draw.rect(
         screen,
         PANEL_DARK,
@@ -929,6 +1540,20 @@ def palette_click(pos):
 
 def run_simulation_tick():
     global arrow_states
+    tick_time = pygame.time.get_ticks() / 1000.0
+    tracked_positions = (
+        set(arrow42_last_signal_time)
+        | set(arrow42_signal_active)
+        | set(arrow42_last_interval)
+    )
+    for tracked_pos in tracked_positions:
+        if tracked_pos not in tiles or tiles[tracked_pos][0] != 42:
+            arrow42_last_signal_time.pop(tracked_pos, None)
+            arrow42_signal_active.pop(tracked_pos, None)
+            arrow42_last_interval.pop(tracked_pos, None)
+
+    clicked_positions = set(pending_arrow_clicks)
+    pending_arrow_clicks.clear()
 
     previous_states = {
         pos: arrow_states.get(
@@ -945,6 +1570,10 @@ def run_simulation_tick():
         }
         for pos in tiles
     }
+    for pos, count in pending_action_signals.items():
+        if pos in incoming:
+            incoming[pos]["count"] += count
+    pending_action_signals.clear()
 
     actions_queue = []
 
@@ -981,6 +1610,40 @@ def run_simulation_tick():
             if source_id in BLOCKER_ARROW_IDS:
                 target["force_off"] = True
 
+    # Resolve occupied-cell hits before evaluating arrows so the hit target
+    # receives its signal during this simulation tick.
+    for source_pos in sorted(tuple(tiles)):
+        source_tile = tiles.get(source_pos)
+        if source_tile is None or source_tile[0] != 30:
+            continue
+
+        source_incoming = incoming.get(source_pos)
+        if (
+            source_incoming is None
+            or source_incoming["count"] <= 0
+            or source_incoming["force_off"]
+        ):
+            continue
+
+        sx, sy = source_pos
+        dx, dy = rotate_offset(
+            (0, -1),
+            source_tile[1],
+            source_tile[2]
+        )
+        target_pos = (sx + dx, sy + dy)
+
+        if target_pos not in tiles:
+            continue
+
+        tiles.pop(source_pos, None)
+        tile_properties.pop(source_pos, None)
+
+        if tiles[target_pos][0] == 30:
+            tiles.pop(target_pos, None)
+            tile_properties.pop(target_pos, None)
+        else:
+            incoming[target_pos]["count"] += 1
     # ==============================
     # EVALUATE ALL ARROWS
     # ==============================
@@ -993,10 +1656,10 @@ def run_simulation_tick():
         sprite_id = tile[0]
         arrow = arrow_functions[sprite_id]
 
-        signal_count = incoming[pos]["count"]
-        force_off = incoming[pos]["force_off"]
-
-        # Previous state of this same tile.
+        signal_count = incoming[pos]['count']
+        if sprite_id == 23 and pos in clicked_positions:
+            signal_count += 1
+        force_off = incoming[pos]['force_off']
         last_signal = previous_states[pos]
 
         try:
@@ -1004,30 +1667,75 @@ def run_simulation_tick():
                 tile,
                 "getInputs"
             )
-            
+
             inputs_met = True
             tx, ty = pos
-            
+
             for dx, dy in required_inputs:
                 input_pos = (
                     tx + dx,
                     ty + dy
                 )
-            
+
                 input_on = previous_states.get(
                     input_pos,
                     (False, DEFAULT_ARROW_COLOR)
                 )[0]
-            
+
                 if not input_on:
                     inputs_met = False
                     break
 
-            result = arrow.handler(
-                signal_count + (1 if inputs_met and len(required_inputs) > 0 else 0),
-                force_off,
-                last_signal
+            total_signals = (
+                signal_count
+                + (
+                    1
+                    if inputs_met and len(required_inputs) > 0
+                    else 0
+                )
             )
+
+            if sprite_id == 41:
+                arrow41_signal_counts[pos] = (
+                    total_signals
+                    if not force_off and inputs_met
+                    else 0
+                )
+            if sprite_id == 42:
+                has_signal = total_signals > 0 and not force_off and inputs_met
+                was_powered = arrow42_signal_active.get(pos, False)
+
+                if has_signal and not was_powered:
+                    previous_signal_time = arrow42_last_signal_time.get(pos)
+                    if previous_signal_time is not None:
+                        arrow42_last_interval[pos] = max(
+                            0.0,
+                            tick_time - previous_signal_time
+                        )
+                    arrow42_last_signal_time[pos] = tick_time
+
+                arrow42_signal_active[pos] = has_signal
+            if arrow.customize is not None:
+                defaults = get_default_properties(sprite_id)
+
+                properties = defaults.copy()
+                properties.update(
+                    tile_properties.get(pos, {})
+                )
+
+                result = arrow.handler(
+                    total_signals,
+                    force_off,
+                    last_signal,
+                    properties
+                )
+
+            else:
+                result = arrow.handler(
+                    total_signals,
+                    force_off,
+                    last_signal
+                )
 
             is_on, color, actions = normalize_handler_result(
                 result,
@@ -1067,6 +1775,8 @@ def run_simulation_tick():
     pending_places = {}
     pending_rotations = {}
     pending_flips = set()
+    pending_move_states = {}
+    pending_move_properties = {}
 
     for source_pos, source_tile, actions in actions_queue:
         sx, sy = source_pos
@@ -1112,6 +1822,26 @@ def run_simulation_tick():
                         new_flipped
                     )
 
+            elif action_type == "advance":
+                if target_pos in tiles:
+                    pending_deletes.add(source_pos)
+                    if tiles[target_pos][0] == source_tile[0]:
+                        pending_deletes.add(target_pos)
+                    else:
+                        pending_action_signals[target_pos] = (
+                            pending_action_signals.get(target_pos, 0) + 1
+                        )
+                elif target_pos not in pending_places:
+                    pending_deletes.add(source_pos)
+                    pending_places[target_pos] = source_tile
+                    pending_move_states[target_pos] = new_states.get(
+                        source_pos,
+                        (False, DEFAULT_ARROW_COLOR)
+                    )
+                    pending_move_properties[target_pos] = tile_properties.get(
+                        source_pos,
+                        {}
+                    ).copy()
             elif action_type == "rotate":
                 degrees = action[3]
 
@@ -1130,6 +1860,7 @@ def run_simulation_tick():
     for pos in pending_deletes:
         tiles.pop(pos, None)
         new_states.pop(pos, None)
+        tile_properties.pop(pos, None)
 
     # ==============================
     # ROTATE EXISTING TILES
@@ -1176,10 +1907,15 @@ def run_simulation_tick():
         if pos not in tiles:
             tiles[pos] = tile
 
-            new_states[pos] = (
-                False,
-                DEFAULT_ARROW_COLOR
+            new_states[pos] = pending_move_states.get(
+                pos,
+                (False, DEFAULT_ARROW_COLOR)
             )
+
+            if pos in pending_move_properties:
+                tile_properties[pos] = pending_move_properties[pos]
+            else:
+                tile_properties.pop(pos, None)
 
     # ==============================
     # UPDATE SIGNAL STATES
@@ -1224,13 +1960,41 @@ while running:
     for event in pygame.event.get():
 
         if event.type == pygame.QUIT:
+            try:
+                save_project_data()
+            except OSError as error:
+                print(f"Could not save project data: {error}")
             running = False
+            continue
+
+        # ==============================
+        # CUSTOMIZATION INPUT
+        # ==============================
+
+        if customize_target is not None:
+
+            if event.type == pygame.MOUSEBUTTONDOWN:
+                if event.button == 1:
+                    handle_customize_click(event.pos)
+
+                continue
+
+            elif event.type == pygame.KEYDOWN:
+                handle_customize_key(event)
+                continue
+
+            # Ignore other input while popup is open.
+            if event.type in (
+                pygame.MOUSEBUTTONUP,
+                pygame.MOUSEMOTION
+            ):
+                continue
 
         # ==============================
         # RESIZE WINDOW
         # ==============================
 
-        elif event.type == pygame.VIDEORESIZE:
+        if event.type == pygame.VIDEORESIZE:
             WIDTH = max(
                 PALETTE_WIDTH + 200,
                 event.w
@@ -1250,6 +2014,7 @@ while running:
         if event.type == pygame.MOUSEBUTTONDOWN:
 
             if event.button == 1:
+
                 if mouse[0] < PALETTE_WIDTH:
                     palette_click(mouse)
 
@@ -1259,6 +2024,16 @@ while running:
 
                     selection_start = grid_pos
                     selection_end = grid_pos
+
+                elif grid_pos in tiles:
+                    sprite_id = tiles[grid_pos][0]
+
+                    if arrow_functions[sprite_id].customize is not None:
+                        open_customize(grid_pos)
+                    elif sprite_id == 23:
+                        pending_arrow_clicks.add(grid_pos)
+                    else:
+                        placing = True
 
                 else:
                     placing = True
@@ -1471,11 +2246,18 @@ while running:
                         for x, y in selected_tiles
                     }
 
+                    clipboard_properties = {
+                        (x - min_x, y - min_y): tile_properties[pos].copy()
+                        for pos in selected_tiles
+                        if pos in tile_properties
+                    }
+
             # CLEAR
 
             elif event.key == pygame.K_c:
                 tiles.clear()
                 arrow_states.clear()
+                tile_properties.clear()
                 selected_tiles.clear()
 
             # PASTE
@@ -1492,11 +2274,28 @@ while running:
                     pasted = {}
 
                     for (x, y), tile in clipboard.items():
-                        pasted[
-                            (paste_x + x, paste_y + y)
-                        ] = tile
+                        new_pos = (
+                            paste_x + x,
+                            paste_y + y
+                        )
+
+                        pasted[new_pos] = tile
 
                     tiles.update(pasted)
+
+                    for (x, y), properties in clipboard_properties.items():
+                        new_pos = (
+                            paste_x + x,
+                            paste_y + y
+                        )
+
+                        tile_properties[new_pos] = properties.copy()
+
+                    for pos in pasted:
+                        arrow_states[pos] = (
+                            False,
+                            DEFAULT_ARROW_COLOR
+                        )
 
                     selected_tiles = set(
                         pasted.keys()
@@ -1511,6 +2310,7 @@ while running:
                 for pos in selected_tiles:
                     tiles.pop(pos, None)
                     arrow_states.pop(pos, None)
+                    tile_properties.pop(pos, None)
 
                 selected_tiles.clear()
 
@@ -1531,9 +2331,17 @@ while running:
     if (
         placing
         and not selecting
+        and customize_target is None
         and selected_sprite is not None
     ):
         if mouse[0] >= PALETTE_WIDTH:
+            if tiles.get(grid_pos) != (
+                selected_sprite,
+                rotation,
+                flipped
+            ):
+                tile_properties.pop(grid_pos, None)
+
             tiles[grid_pos] = (
                 selected_sprite,
                 rotation,
@@ -1544,9 +2352,14 @@ while running:
     # DELETE
     # ==============================
 
-    if deleting and mouse[0] >= PALETTE_WIDTH:
+    if (
+        deleting
+        and mouse[0] >= PALETTE_WIDTH
+        and customize_target is None
+    ):
         tiles.pop(grid_pos, None)
         arrow_states.pop(grid_pos, None)
+        tile_properties.pop(grid_pos, None)
 
     # ==============================
     # DRAW
@@ -1560,7 +2373,27 @@ while running:
     draw_preview()
     draw_palette()
 
+    draw_customize_popup()
+
     pygame.display.flip()
+
 
 pygame.quit()
 sys.exit()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

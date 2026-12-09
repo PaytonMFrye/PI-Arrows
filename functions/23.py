@@ -1,0 +1,12 @@
+﻿def handler(signal_count, force_off, last_signal):
+    if signal_count > 0:
+        return True, (255, 127, 0)
+    return False, (0, 0, 0)
+
+
+def get_outputs():
+    return [(0, -1)]
+
+
+def get_inputs():
+    return []
